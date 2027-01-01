@@ -181,6 +181,13 @@ def styled(cfg, context, *, runner=_execute, catalog=None):
     else:
         args = ["--diffusion-model", model, "--vae", str(Path(cfg.sdcpp_vae_path).expanduser().resolve()),
                 "--llm", str(Path(cfg.sdcpp_llm_path).expanduser().resolve())]
+    from . import guidance as evidence
+    before = None
+    if len(adapters) > 1 and hasattr(catalog, "path"):
+        try:
+            before = evidence.checkpoint(model)
+        except (OSError, ValueError):
+            pass
     job = HOME / "generated-images" / uuid.uuid4().hex
     job.mkdir(parents=True, mode=0o700)
     path = job / "result.png"
@@ -209,6 +216,14 @@ def styled(cfg, context, *, runner=_execute, catalog=None):
         except BaseException:
             path.unlink(missing_ok=True)
             raise
+    if before:
+        from .capabilities import _png
+        try:
+            if _png(str(path), (w, h)) and before == evidence.checkpoint(model):
+                evidence.record(catalog.path.parent, before, adapters)
+        except (OSError, ValueError):
+            # Optional history must never invalidate a successful image.
+            pass
     applied = [{k: a[k] for k in ("id", "strength", "trigger")} for a in adapters]
     recipe = dict(**options, prompt=prompt, width=w, height=h, seed=seed, steps=steps, guidance=guidance,
                   image_paths=refs, loras=[dict(id=a["id"], strength=a["strength"],

@@ -327,3 +327,19 @@ On a service with an imported sample cache, `models[].lora_samples` maps registe
 Prefer a known local `preview`, then `sample`, then a placeholder. A publisher image shows an example style. Its generation settings and compatibility with a particular checkpoint are unknown. Keep using `compatible_models` for selection and check `output.applied` after inference. A missing sample never enables or disables an adapter.
 
 The offline importer `gpu_pipeline.samples.install(folder, records)` needs Pillow and a trusted map of adapter SHA-256 to a tuple containing the weight Path, image Path named by the digest and verified publisher URL. Use the `lora-samples` folder beside loras.json. Import only approved images matched to the publisher's exact version. No preview downloads occur during queries. Reimport after moving or replacing weights. Keep third-party images out of release packages.
+
+### LoRA prompts and stack evidence
+
+Use the existing `loras` request. For each adapter, display `guidance.status` (required, suggested, unnecessary or unknown), `phrases`, `source`, `evidence`, `example`, `family` and `conflict` when present. A missing phrase leaves its necessity unknown unless the source explicitly says otherwise. Examples are starting points. Display the saved `trigger` first and preserve it when changing a recipe. New fields are optional and read-only.
+
+Treat an empty `compatible_models` as no recommended aliases. Only fall back to matching nonempty families if the field is absent. Hide recommendations for missing files or conflicts, including a base checkpoint paired with a distilled variant. A warning on an existing recipe preserves the layers. Existing server validation and explicit cross-lineage requirements still apply.
+
+To import a local JSON manifest, run `python3 -m gpu_pipeline.guidance /path/to/reviewed.json` in the service environment. Use `--folder` for a separate service support directory. The command replaces the local guidance index after checking the full SHA-256 of each catalogued match. Supply a complete manifest and retain the original. Uncatalogued records are skipped. The imported file must be a regular JSON file of at most 8 MiB. A sample input follows. Substitute an actual digest.
+
+```json
+{"models":[{"sha256":"<64 hexadecimal digits>","base_model":"Flux.2 Klein 9B","status":"suggested","phrases":["ink drawing of <subject>"],"example":"ink drawing of a lighthouse","source":"Local model card","evidence":"Creator suggestion"}]}
+```
+
+A version manifest can use `triggers` instead of `phrases`. Separate alternatives, fill template slots and preview changes before applying them. The editor keeps selected phrases on individual layers. When a custom phrase is active, the editor combines all active phrases in order with the stage text and sends the result as `prompt` with `use_trigger` false on every layer. Otherwise the existing service applies requested saved triggers. Disabled and zero-strength layers contribute nothing. Engine-specific loader tags remain internal.
+
+The optional `tested_stacks` array lists checkpoint aliases and ordered `layers` with `id` and `strength`. Require an exact match to label a stack tested. This records successful application and a valid output image, without judging its appearance. The private `lora-stacks.json` keeps up to 32 recent combinations per checkpoint digest. It contains no prompts or reference images. Experimental suggestions are untested. The separate `lora-guidance.json` contains imported examples. Removing these files clears the corresponding evidence without modifying saved recipes or the catalog.

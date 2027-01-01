@@ -9,7 +9,7 @@ import re
 import threading
 from pathlib import Path
 
-from . import samples
+from . import guidance, samples
 from .discovery import _private_file, adapter_files, inspect_adapter
 
 from .sd_checkpoints import FAMILIES as SD_FAMILIES, PROFILES, adapter_family
@@ -149,11 +149,12 @@ class Catalog:
         if not isinstance(rows, dict):
             return {}
         families = {}
+        evidence = guidance.read(self.path.parent / guidance.INDEX)
         for key, row in rows.items():
             if not isinstance(row, dict) or row.get("id") != key or row.get("family") not in FAMILIES:
                 continue
             sample = samples.lookup(folder, index, row)
-            if sample:
+            if sample and not guidance.lookup(evidence, key, row["family"])["conflict"]:
                 families.setdefault(row["family"], {})[key] = sample
         return {name: families[supported(cfg)] for name, cfg in self.models.items()
                 if supported(cfg) in families}
@@ -229,8 +230,10 @@ class Catalog:
                       for m in self.models.values()]
             folder = self.path.parent / "lora-samples"
             index = samples.read_index(folder)
-            return dict(revision=token, warnings=warnings, models=models,
-                        adapters=[card(r, models, samples.lookup(folder, index, r)) for r in rows.values()])
+            cards = [card(r, models, samples.lookup(folder, index, r)) for r in rows.values()]
+            guidance.enrich(cards, self.path.parent)
+            return dict(revision=token, warnings=warnings, models=models, adapters=cards,
+                        tested_stacks=guidance.tested(self.path.parent, models, self.models, cards))
 
     def resolve(self, cfg, context, *, verify_files=True):
         items = context.get("loras")

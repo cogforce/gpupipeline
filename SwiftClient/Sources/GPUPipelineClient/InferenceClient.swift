@@ -494,6 +494,28 @@ public struct PipelineMetrics: Sendable {
 }
 
 public struct AdapterCatalog: Decodable, Sendable {
+    public struct Guidance: Decodable, Sendable {
+        public let phrases: [String]
+        public let status, source, evidence, example, family, conflict: String
+    }
+
+    public struct Stack: Decodable, Sendable {
+        public struct Layer: Decodable, Sendable, Equatable {
+            public let id: String
+            public let strength: Double
+            public init(id: String, strength: Double) {
+                self.id = id
+                self.strength = strength
+            }
+        }
+        public let checkpoint: String
+        public let layers: [Layer]
+        public func matches(_ name: String, _ active: [Layer]) -> Bool {
+            checkpoint == name && layers == active
+        }
+    }
+    public let tested_stacks: [Stack]?
+
     public struct Checkpoint: Decodable, Sendable {
         public let name, family: String
         public let default_id: String?
@@ -510,6 +532,18 @@ public struct AdapterCatalog: Decodable, Sendable {
         public let sample: LoRASample?
         public let suggested_category: String?
         public let compatible_models: [String]?
+        public let guidance: Guidance?
+
+        public func supports(_ checkpoint: Checkpoint?) -> Bool {
+            guard let checkpoint, !missing, !family.isEmpty, family == checkpoint.family,
+                  guidance?.conflict.isEmpty != false else { return false }
+            return compatible_models?.contains(checkpoint.name) ?? true
+        }
+
+        public var phraseChoices: [String] {
+            let imported = guidance?.phrases ?? []
+            return trigger.isEmpty ? imported : [trigger] + imported.filter { $0 != trigger }
+        }
         public let inputs, result: PipelineJSONValue?
         public var displayCategory: String {
             if let suggestion = suggested_category,
