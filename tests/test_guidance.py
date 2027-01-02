@@ -87,7 +87,9 @@ class GuidanceTests(unittest.TestCase):
             self.assertFalse(self.catalog.query()["tested_stacks"])
             with patch.object(image_jobs, "verify_application"):
                 run()
-        stack, = self.catalog.query()["tested_stacks"]
+        guidance._checkpoint.cache_clear()
+        with patch.object(guidance, "_checkpoint", side_effect=AssertionError("catalog hashed checkpoint")):
+            stack, = self.catalog.query()["tested_stacks"]
         self.assertEqual(stack["checkpoint"], "base")
         self.assertEqual([v["id"] for v in stack["layers"]], self.keys)
         self.assertNotIn("private subject", (self.root / guidance.RUNS).read_text())

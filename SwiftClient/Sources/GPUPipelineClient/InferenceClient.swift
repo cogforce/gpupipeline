@@ -493,6 +493,30 @@ public struct PipelineMetrics: Sendable {
     public var staleAt: Date? { sampledAt?.addingTimeInterval(120) }
 }
 
+public enum LoRAPrompt {
+    public static func fill(_ template: String, slots: [String: String]) -> String? {
+        var output = ""
+        var start = template.startIndex
+        for match in template.matches(of: #/<[^<>]+>|\[[^\[\]]+\]/#) {
+            let key = String(template[match.range])
+            guard let value = slots[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty, value.utf8.count <= 4096 else { return nil }
+            output += template[start..<match.range.lowerBound] + value
+            guard output.utf8.count <= 4096 else { return nil }
+            start = match.range.upperBound
+        }
+        output += template[start...]
+        return output.utf8.count <= 4096 ? output : nil
+    }
+
+    public static func contains(_ text: String, phrase: String) -> Bool {
+        guard !phrase.isEmpty else { return false }
+        let literal = NSRegularExpression.escapedPattern(for: phrase)
+        return text.range(of: #"(?<!\w)"# + literal + #"(?!\w)"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil
+    }
+}
+
 public struct AdapterCatalog: Decodable, Sendable {
     public struct Guidance: Decodable, Sendable {
         public let phrases: [String]

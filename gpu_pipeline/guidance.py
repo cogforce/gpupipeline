@@ -136,11 +136,17 @@ def _checkpoint(path, stamp):
     return value
 
 
-def checkpoint(path):
+def _identity(path):
     path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise ValueError("Missing checkpoint")
-    return _checkpoint(path, tuple(fingerprint(path)))
+    stamp = tuple(fingerprint(path))
+    return path, stamp, hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
+
+
+def checkpoint(path):
+    path, stamp, identity = _identity(path)
+    return _checkpoint(path, stamp), identity
 
 
 def stack_key(layers):
@@ -160,14 +166,17 @@ def stack_key(layers):
     return result
 
 
-def record(folder, digest, adapters):
+def record(folder, verified, adapters):
+    digest, identity = verified
     layers = stack_key(adapters)
     with LOCK:
         history = read(folder / RUNS)
-        runs = history.get(digest, [])
+        # Bind successful runs to the exact local file without recording paths.
+        previous = history.get(digest)
+        runs = previous.get("layers") if isinstance(previous, dict) else []
         if not isinstance(runs, list):
             runs = []
-        history[digest] = [layers] + [s for s in runs if s != layers][:31]
+        history[digest] = dict(identity=identity, layers=[layers] + [s for s in runs if s != layers][:31])
         save(folder / RUNS, history)
 
 
@@ -177,23 +186,13 @@ def tested(folder, models, configs, cards):
         return []
     allowed = {a["id"]: set(a["compatible_models"]) for a in cards}
     output = []
-    # Avoid opening unrelated model weights when the recorded layers do not fit.
-    candidates = set()
-    for runs in history.values():
-        if not isinstance(runs, list):
-            continue
-        for stack in runs[:32]:
-            try:
-                layers = stack_key(stack)
-            except ValueError:
-                continue
-            candidates.update(set.intersection(*(allowed.get(layer["id"], set()) for layer in layers)))
+    # Catalog reads may hold a lock. Only stat files here, never hash model weights.
+    known = {v["identity"]: v.get("layers") for key, v in history.items()
+             if SHA.fullmatch(key) and isinstance(v, dict) and isinstance(v.get("identity"), str)}
     for model in models:
         name = model["name"]
-        if name not in candidates:
-            continue
         try:
-            runs = history.get(checkpoint(configs[name].path))
+            runs = known.get(_identity(configs[name].path)[2])
         except (OSError, ValueError, RuntimeError):
             continue
         if not isinstance(runs, list):

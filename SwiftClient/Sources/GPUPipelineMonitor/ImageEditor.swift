@@ -385,7 +385,7 @@ private struct StageEditor: View {
                 Text(verbatim: stage.rendered(adapters)).textSelection(.enabled)
                 let cues = stage.prefix(adapters)
                 if cues.enumerated().contains(where: { i, cue in
-                    (Array(cues.prefix(i)) + [stage.prompt]).contains { $0.localizedCaseInsensitiveContains(cue) }
+                    (Array(cues.prefix(i)) + [stage.prompt]).contains { LoRAPrompt.contains($0, phrase: cue) }
                 }) {
                     Label("Repeated trigger in this stage", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
@@ -466,14 +466,7 @@ private struct PhrasePanel: View {
         }
         return result
     }
-    private var filled: String {
-        placeholders.reduce(phrase) { text, key in
-            text.replacingOccurrences(of: key, with: slots[key, default: ""].trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-    }
-    private var complete: Bool {
-        placeholders.allSatisfy { !slots[$0, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    }
+    private var filled: String { LoRAPrompt.fill(phrase, slots: slots) ?? "" }
     private var proposal: EditStage {
         var draft = stage
         if let index {
@@ -488,7 +481,7 @@ private struct PhrasePanel: View {
         guard !filled.isEmpty else { return false }
         var other = stage
         other.layers.removeAll { $0.id == row.id }
-        return other.rendered(adapters).localizedCaseInsensitiveContains(filled)
+        return LoRAPrompt.contains(other.rendered(adapters), phrase: filled)
     }
     private func copy(_ value: String) {
         NSPasteboard.general.clearContents()
@@ -521,8 +514,11 @@ private struct PhrasePanel: View {
                 ForEach(placeholders, id: \.self) { key in
                     TextField("Fill " + key, text: Binding(get: { slots[key] ?? "" }, set: { slots[key] = $0 }))
                 }
-                let ready = complete
+                let ready = !filled.isEmpty
                     && !filled.lowercased().contains("<lora:") && row.phraseChoices.contains(phrase)
+                if filled.isEmpty && placeholders.allSatisfy({ !(slots[$0] ?? "").isEmpty }) {
+                    Text("Check the fields. The phrase must fit in 4096 UTF-8 bytes.").foregroundStyle(.orange)
+                }
                 if duplicate { Text("Already present in this prompt").foregroundStyle(.orange) }
                 if ready && row.supports(checkpoint) {
                     Text("Preview").bold()
@@ -539,7 +535,7 @@ private struct PhrasePanel: View {
                 Text("Example · untested").bold()
                 Text(verbatim: example).textSelection(.enabled)
                 let joined = stage.rendered(adapters)
-                let repeats = stage.prefix(adapters).contains { example.localizedCaseInsensitiveContains($0) }
+                let repeats = stage.prefix(adapters).contains { LoRAPrompt.contains(example, phrase: $0) }
                 if repeats { Text("Example repeats an active trigger").foregroundStyle(.orange) }
                 DisclosureGroup("Preview appended prompt") {
                     Text(verbatim: joined + (stage.prompt.isEmpty ? "" : " ") + example).textSelection(.enabled)
@@ -548,7 +544,7 @@ private struct PhrasePanel: View {
                     Button("Copy example") { copy(example) }
                     Button("Append example") {
                         stage.prompt += (stage.prompt.isEmpty ? "" : " ") + example
-                    }.disabled(stage.prompt.contains(example) || repeats)
+                    }.disabled(LoRAPrompt.contains(stage.prompt, phrase: example) || repeats)
                 }
             }
             if row.supports(checkpoint), let checkpoint, stage.layers.allSatisfy({ layer in

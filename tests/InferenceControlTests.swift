@@ -4,6 +4,10 @@ import Foundation
 @main
 struct InferenceControlTests {
     static func main() async throws {
+        precondition(LoRAPrompt.fill("<one> [two]", slots: ["<one>":"[two]", "[two]":"ink"]) == "[two] ink")
+        precondition(LoRAPrompt.fill("<x><x>", slots: ["<x>": String(repeating: "x", count: 2049)]) == nil)
+        precondition(!LoRAPrompt.contains("pink", phrase: "ink"))
+        precondition(LoRAPrompt.contains("Blue INK, paper", phrase: "ink"))
         let legacyRow = #"{"id":"a","path":"p","hint":"","missing":false,"name":"Ink","family":"klein-9b","category":"Uncategorized","trigger":"","negative":false,"strength":1}"#
         let old = try JSONDecoder().decode(AdapterCatalog.Adapter.self, from: Data(legacyRow.utf8))
         precondition(old.preview == nil && old.sample == nil && old.displayCategory == "Uncategorized")
