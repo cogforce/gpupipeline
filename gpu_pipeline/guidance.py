@@ -172,11 +172,11 @@ def record(folder, verified, adapters):
     with LOCK:
         history = read(folder / RUNS)
         # Bind successful runs to the exact local file without recording paths.
-        previous = history.get(digest)
+        previous = history.get(identity)
         runs = previous.get("layers") if isinstance(previous, dict) else []
         if not isinstance(runs, list):
             runs = []
-        history[digest] = dict(identity=identity, layers=[layers] + [s for s in runs if s != layers][:31])
+        history[identity] = dict(digest=digest, layers=[layers] + [s for s in runs if s != layers][:31])
         save(folder / RUNS, history)
 
 
@@ -187,8 +187,9 @@ def tested(folder, models, configs, cards):
     allowed = {a["id"]: set(a["compatible_models"]) for a in cards}
     output = []
     # Catalog reads may hold a lock. Only stat files here, never hash model weights.
-    known = {v["identity"]: v.get("layers") for key, v in history.items()
-             if SHA.fullmatch(key) and isinstance(v, dict) and isinstance(v.get("identity"), str)}
+    known = {key: v.get("layers") for key, v in history.items()
+             if SHA.fullmatch(key) and isinstance(v, dict) and isinstance(v.get("digest"), str)
+             and SHA.fullmatch(v["digest"])}
     for model in models:
         name = model["name"]
         try:

@@ -95,3 +95,16 @@ class GuidanceTests(unittest.TestCase):
         self.assertNotIn("private subject", (self.root / guidance.RUNS).read_text())
         self.model.write_bytes(b"different checkpoint")
         self.assertFalse(self.catalog.query()["tested_stacks"])
+
+    def test_identical_checkpoint_copies_keep_separate_history(self):
+        other = self.root / "copy-klein-9b.gguf"
+        other.write_bytes(self.model.read_bytes())
+        layers = [dict(id=k, strength=0.5) for k in self.keys]
+        guidance.record(self.root, guidance.checkpoint(self.model), layers)
+        guidance.record(self.root, guidance.checkpoint(other), layers[::-1])
+        models = [dict(name=name) for name in ("first", "second")]
+        configs = dict(first=self.cfg, second=SimpleNamespace(path=other))
+        cards = [dict(id=k, compatible_models=list(configs)) for k in self.keys]
+        runs = guidance.tested(self.root, models, configs, cards)
+        self.assertEqual(runs, [dict(checkpoint="first", layers=layers),
+                                dict(checkpoint="second", layers=layers[::-1])])
