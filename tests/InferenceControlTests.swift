@@ -4,6 +4,10 @@ import Foundation
 @main
 struct InferenceControlTests {
     static func main() async throws {
+        precondition(LoRAPrompt.fill("<one> [two]", slots: ["<one>":"[two]", "[two]":"ink"]) == "[two] ink")
+        precondition(LoRAPrompt.fill("<x><x>", slots: ["<x>": String(repeating: "x", count: 2049)]) == nil)
+        precondition(!LoRAPrompt.contains("pink", phrase: "ink"))
+        precondition(LoRAPrompt.contains("Blue INK, paper", phrase: "ink"))
         let legacyRow = #"{"id":"a","path":"p","hint":"","missing":false,"name":"Ink","family":"klein-9b","category":"Uncategorized","trigger":"","negative":false,"strength":1}"#
         let old = try JSONDecoder().decode(AdapterCatalog.Adapter.self, from: Data(legacyRow.utf8))
         precondition(old.preview == nil && old.sample == nil && old.displayCategory == "Uncategorized")
@@ -11,6 +15,19 @@ struct InferenceControlTests {
         let card = try JSONDecoder().decode(AdapterCatalog.Adapter.self, from: Data((String(legacyRow.dropLast()) + extra).utf8))
         precondition(card.displayCategory == "Ink (suggested)" && card.compatible_models == ["a"])
         precondition(card.changes["suggested_category"] == nil)
+        let decoder = JSONDecoder()
+        let checkpoint = try decoder.decode(AdapterCatalog.Checkpoint.self,
+            from: Data(#"{"name":"a","family":"klein-9b"}"#.utf8))
+        let blocked = try decoder.decode(AdapterCatalog.Adapter.self,
+            from: Data((String(legacyRow.dropLast()) + #","compatible_models":[]}"#).utf8))
+        precondition(old.supports(checkpoint) && card.supports(checkpoint) && !blocked.supports(checkpoint))
+        let stack = try decoder.decode(AdapterCatalog.Stack.self,
+            from: Data(#"{"checkpoint":"a","layers":[{"id":"ink","strength":0.4},{"id":"metal","strength":0.7}]}"#.utf8))
+        precondition(stack.matches("a", stack.layers))
+        precondition(!stack.matches("b", stack.layers))
+        precondition(!stack.matches("a", Array(stack.layers.reversed())))
+        precondition(!stack.matches("a", [.init(id: "ink", strength: 0.5), stack.layers[1]]))
+        precondition(!stack.matches("a", [.init(id: "paper", strength: 0.4), stack.layers[1]]))
         let sample = #"{"path":"/tmp/example.jpg","mime_type":"image/jpeg","width":512,"height":768,"source":"https://image.civitai.com/test.jpg"}"#
         let sampleRow = String(legacyRow.dropLast()) + #","sample":"# + sample + "}"
         let sampled = try JSONDecoder().decode(AdapterCatalog.Adapter.self, from: Data(sampleRow.utf8))

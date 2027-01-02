@@ -493,7 +493,53 @@ public struct PipelineMetrics: Sendable {
     public var staleAt: Date? { sampledAt?.addingTimeInterval(120) }
 }
 
+public enum LoRAPrompt {
+    public static func fill(_ template: String, slots: [String: String]) -> String? {
+        var output = ""
+        var start = template.startIndex
+        for match in template.matches(of: #/<[^<>]+>|\[[^\[\]]+\]/#) {
+            let key = String(template[match.range])
+            guard let value = slots[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty, value.utf8.count <= 4096 else { return nil }
+            output += template[start..<match.range.lowerBound] + value
+            guard output.utf8.count <= 4096 else { return nil }
+            start = match.range.upperBound
+        }
+        output += template[start...]
+        return output.utf8.count <= 4096 ? output : nil
+    }
+
+    public static func contains(_ text: String, phrase: String) -> Bool {
+        guard !phrase.isEmpty else { return false }
+        let literal = NSRegularExpression.escapedPattern(for: phrase)
+        return text.range(of: #"(?<!\w)"# + literal + #"(?!\w)"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil
+    }
+}
+
 public struct AdapterCatalog: Decodable, Sendable {
+    public struct Guidance: Decodable, Sendable {
+        public let phrases: [String]
+        public let status, source, evidence, example, family, conflict: String
+    }
+
+    public struct Stack: Decodable, Sendable {
+        public struct Layer: Decodable, Sendable, Equatable {
+            public let id: String
+            public let strength: Double
+            public init(id: String, strength: Double) {
+                self.id = id
+                self.strength = strength
+            }
+        }
+        public let checkpoint: String
+        public let layers: [Layer]
+        public func matches(_ name: String, _ active: [Layer]) -> Bool {
+            checkpoint == name && layers == active
+        }
+    }
+    public let tested_stacks: [Stack]?
+
     public struct Checkpoint: Decodable, Sendable {
         public let name, family: String
         public let default_id: String?
@@ -510,6 +556,18 @@ public struct AdapterCatalog: Decodable, Sendable {
         public let sample: LoRASample?
         public let suggested_category: String?
         public let compatible_models: [String]?
+        public let guidance: Guidance?
+
+        public func supports(_ checkpoint: Checkpoint?) -> Bool {
+            guard let checkpoint, !missing, !family.isEmpty, family == checkpoint.family,
+                  guidance?.conflict.isEmpty != false else { return false }
+            return compatible_models?.contains(checkpoint.name) ?? true
+        }
+
+        public var phraseChoices: [String] {
+            let imported = guidance?.phrases ?? []
+            return trigger.isEmpty ? imported : [trigger] + imported.filter { $0 != trigger }
+        }
         public let inputs, result: PipelineJSONValue?
         public var displayCategory: String {
             if let suggestion = suggested_category,

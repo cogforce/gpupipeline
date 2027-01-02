@@ -7,6 +7,8 @@ private struct Layer: Codable, Identifiable {
     var strength: Double
     var enabled = true
     var trigger = false
+    var phrase: String?
+    var active: Bool { enabled && strength != 0 }
     var fields: [String: Any] {
         ["id": id, "strength": strength, "enabled": enabled, "use_trigger": trigger]
     }
@@ -15,6 +17,19 @@ private struct Layer: Codable, Identifiable {
 private struct EditStage: Codable {
     var prompt = ""
     var layers: [Layer] = []
+    func prefix(_ adapters: [AdapterCatalog.Adapter]) -> [String] {
+        layers.filter(\.active).compactMap { layer in
+            if let phrase = layer.phrase { return phrase }
+            guard layer.trigger, let row = adapters.first(where: { $0.id == layer.id }),
+                  !row.trigger.isEmpty else { return nil }
+            return row.trigger
+        }
+    }
+
+    func rendered(_ adapters: [AdapterCatalog.Adapter]) -> String {
+        (prefix(adapters) + [prompt]).joined(separator: " ")
+    }
+
     var steps = 4
     var guidance = 1.0
     var seed = 42
@@ -27,11 +42,20 @@ private struct Recipe: Codable {
     var width = 512
     var height = 512
 
-    func requests() -> [[String: Any]] {
+    func requests(_ adapters: [AdapterCatalog.Adapter]) -> [[String: Any]] {
         stages.enumerated().map { i, stage in
             var context: [String: Any] = ["prompt": stage.prompt, "loras": stage.layers.map(\.fields),
                 "seed": stage.seed, "steps": stage.steps, "guidance": stage.guidance,
                 "width": width, "height": height]
+            // Only materialize selected phrases for new recipes. Preserve the legacy wire format.
+            if stage.layers.contains(where: { $0.active && $0.phrase != nil }) {
+                context["prompt"] = stage.rendered(adapters)
+                context["loras"] = stage.layers.map { layer in
+                    var fields = layer.fields
+                    fields["use_trigger"] = false
+                    return fields
+                }
+            }
             var inputs: [String: Any] = [:]
             if i == 0 { context["image_paths"] = images }
             else { inputs["image_paths"] = ["edit\(i).output.path"] }
@@ -114,12 +138,15 @@ struct ImageEditor: View {
         message = "Submitting edits…"
         defer { busy = false; job = nil }
         do {
-            let handle = try await client.submitChain(steps: recipe.requests())
+            let handle = try await client.submitChain(steps: recipe.requests(catalog?.adapters ?? []))
             job = handle.requestID
             message = "Queued · \(handle.requestID)"
             let result = try await handle.result()
             let failed = result.steps?.first { $0.status == "failed" }?.name
             message = [failed, result.error ?? result.status].compactMap { $0 }.joined(separator: " · ")
+            if result.status == "succeeded", let refreshed = try? await client.loras() {
+                catalog = refreshed
+            }
             output = result.outputPayload?.objectValue?["path"]?.stringValue
         } catch { message = error.localizedDescription }
     }
@@ -140,7 +167,7 @@ struct ImageEditor: View {
                         if let id = checkpoint?.default_id, let preset = adapter(id) {
                             Button("Add preset · " + preset.name) {
                                 recipe.stages[selected].layers.append(Layer(id: id, strength: checkpoint?.default_strength ?? preset.strength))
-                            }.disabled(dirty || preset.missing || preset.family != checkpoint?.family ||
+                            }.disabled(dirty || !preset.supports(checkpoint) ||
                                        recipe.stages[selected].layers.contains { $0.id == id })
                         }
                         references
@@ -208,7 +235,7 @@ struct ImageEditor: View {
 
     @ViewBuilder private func adapterRow(_ row: AdapterCatalog.Adapter) -> some View {
         let reason = row.missing ? "File missing" : row.family.isEmpty ? "Confirm checkpoint family" :
-            row.family != checkpoint?.family ? "Requires \(row.family)" : ""
+            row.supports(checkpoint) ? "" : "No compatible checkpoint selected"
         DisclosureGroup {
             if let sample = row.preview, !row.missing,
                let image = NSImage(contentsOfFile: sample.path) {
@@ -227,10 +254,14 @@ struct ImageEditor: View {
             if row.inputs != nil {
                 Text("Prompt + ordered images → PNG")
                 Text("Strength \(row.negative ? "−2" : "0") to 2 · 1–100 steps · 256–1024 px")
-                let aliases = (catalog?.models ?? []).filter { !row.missing && !row.family.isEmpty && $0.family == row.family }
+                let aliases = (catalog?.models ?? []).filter { row.supports($0) }
                 Text(aliases.isEmpty ? "No matching checkpoint" : aliases.map(\.name).joined(separator: ", "))
                     .font(.caption).textSelection(.enabled)
             }
+            PhrasePanel(stage: $recipe.stages[selected], row: row, adapters: catalog?.adapters ?? [],
+                        checkpoint: checkpoint, stacks: catalog?.tested_stacks ?? [])
+                .id(selected)
+                .disabled(dirty)
             Text(row.path).font(.caption).textSelection(.enabled)
             if !row.hint.isEmpty { Text(row.hint).font(.caption) }
             AdapterSettings(row: row) { updated in
@@ -244,7 +275,11 @@ struct ImageEditor: View {
                 VStack(alignment: .leading) {
                     Text(row.name)
                     if !reason.isEmpty { Text(reason).font(.caption).foregroundStyle(.secondary) }
-                    if !row.trigger.isEmpty { Text(row.trigger).font(.caption) }
+                    if !row.trigger.isEmpty {
+                        Text(row.trigger).font(.caption)
+                    } else if let info = row.guidance {
+                        Text("Trigger · " + info.status.capitalized).font(.caption)
+                    }
                 }
                 Spacer()
                 Button("Add") {
@@ -305,7 +340,8 @@ struct ImageEditor: View {
                 }.disabled(recipe.stages.count == 1)
             }
             Text(selected == 0 ? "Describe each reference by number." : "This stage edits the previous result.")
-            StageEditor(stage: $recipe.stages[selected], adapters: catalog?.adapters ?? []).id(selected)
+            StageEditor(stage: $recipe.stages[selected], adapters: catalog?.adapters ?? [],
+                        checkpoint: checkpoint, stacks: catalog?.tested_stacks ?? []).id(selected)
         }
     }
 }
@@ -333,6 +369,8 @@ private struct AdapterSettings: View {
 private struct StageEditor: View {
     @Binding var stage: EditStage
     let adapters: [AdapterCatalog.Adapter]
+    let checkpoint: AdapterCatalog.Checkpoint?
+    let stacks: [AdapterCatalog.Stack]
     var body: some View {
         TextField("Edit prompt", text: $stage.prompt, axis: .vertical).lineLimit(2...6)
         HStack {
@@ -341,6 +379,32 @@ private struct StageEditor: View {
             TextField("Guidance", value: $stage.guidance, format: .number).frame(width: 55)
             Text("Seed")
             TextField("Seed", value: $stage.seed, format: .number).frame(width: 100)
+        }
+        GroupBox("Final prompt") {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(verbatim: stage.rendered(adapters)).textSelection(.enabled)
+                let cues = stage.prefix(adapters)
+                if cues.enumerated().contains(where: { i, cue in
+                    (Array(cues.prefix(i)) + [stage.prompt]).contains { LoRAPrompt.contains($0, phrase: cue) }
+                }) {
+                    Label("Repeated trigger in this stage", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+                if let checkpoint {
+                    let active = stage.layers.filter(\.active)
+                    let key = active.map { AdapterCatalog.Stack.Layer(id: $0.id, strength: $0.strength) }
+                    let verified = stacks.contains { $0.matches(checkpoint.name, key) }
+                    Text(checkpoint.name).font(.caption)
+                    if active.count > 1 {
+                        Text(verified ? "Tested locally · execution only" : "Untested combination")
+                            .font(.caption.bold())
+                        ForEach(Array(active.enumerated()), id: \.element.id) { position, layer in
+                            let name = adapters.first { $0.id == layer.id }?.name ?? "Missing"
+                            Text("\(position + 1). \(name) × \(layer.strength.formatted())").font(.caption)
+                        }
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
         }
         Text("Blend layers").font(.headline)
         ForEach($stage.layers) { $layer in
@@ -353,7 +417,12 @@ private struct StageEditor: View {
                     Button("Reset") { layer.strength = row?.strength ?? 1 }
                 }
                 HStack {
-                    Toggle("Use trigger", isOn: $layer.trigger).disabled(row?.trigger.isEmpty != false)
+                    if let phrase = layer.phrase {
+                        Text(verbatim: phrase).lineLimit(2)
+                        Button("Clear phrase") { layer.phrase = nil }
+                    } else {
+                        Toggle("Use trigger", isOn: $layer.trigger).disabled(row?.trigger.isEmpty != false)
+                    }
                     Spacer()
                     let id = layer.id
                     Button("Move up") {
@@ -363,7 +432,147 @@ private struct StageEditor: View {
                     }
                     Button("Remove") { stage.layers.removeAll { $0.id == id } }
                 }
+                if let row {
+                    if !row.supports(checkpoint) {
+                        Label("Check layer compatibility", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                    DisclosureGroup("Prompts and stacking") {
+                        PhrasePanel(stage: $stage, row: row, adapters: adapters,
+                                    checkpoint: checkpoint, stacks: stacks)
+                    }
+                }
             }.padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
         }
+    }
+}
+
+private struct PhrasePanel: View {
+    @Binding var stage: EditStage
+    let row: AdapterCatalog.Adapter
+    let adapters: [AdapterCatalog.Adapter]
+    let checkpoint: AdapterCatalog.Checkpoint?
+    let stacks: [AdapterCatalog.Stack]
+    @State private var choice: String?
+    @State private var slots: [String: String] = [:]
+
+    private var index: Int? { stage.layers.firstIndex { $0.id == row.id } }
+    private var phrase: String { choice ?? row.phraseChoices.first ?? "" }
+    private var placeholders: [String] {
+        var result: [String] = []
+        for match in phrase.matches(of: #/<[^<>]+>|\[[^\[\]]+\]/#) {
+            let key = String(phrase[match.range])
+            if !result.contains(key) { result.append(key) }
+        }
+        return result
+    }
+    private var filled: String { LoRAPrompt.fill(phrase, slots: slots) ?? "" }
+    private var proposal: EditStage {
+        var draft = stage
+        if let index {
+            draft.layers[index].trigger = false
+            draft.layers[index].phrase = filled
+        } else {
+            draft.layers.append(Layer(id: row.id, strength: row.strength, phrase: filled))
+        }
+        return draft
+    }
+    private var duplicate: Bool {
+        guard !filled.isEmpty else { return false }
+        var other = stage
+        other.layers.removeAll { $0.id == row.id }
+        return LoRAPrompt.contains(other.rendered(adapters), phrase: filled)
+    }
+    private func copy(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            let info = row.guidance
+            Text("Trigger · " + (row.trigger.isEmpty ? (info?.status.capitalized ?? "Unknown") : "Saved"))
+                .font(.subheadline.bold())
+            if let info {
+                if !row.trigger.isEmpty {
+                    Text("Saved phrase takes priority · source " + info.status)
+                }
+                if !info.conflict.isEmpty { Text(info.conflict).foregroundStyle(.orange) }
+                Text(verbatim: [info.evidence, info.source].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            if row.phraseChoices.isEmpty && info?.status != "unnecessary" {
+                Text("No verified phrase. Enter one in Trigger words if known.").foregroundStyle(.secondary)
+            }
+            if !row.phraseChoices.isEmpty {
+                Menu("Choose phrase") {
+                    ForEach(row.phraseChoices, id: \.self) { word in
+                        Button(word) { choice = word; slots = [:] }
+                    }
+                }
+                Text(verbatim: phrase).textSelection(.enabled)
+                ForEach(placeholders, id: \.self) { key in
+                    TextField("Fill " + key, text: Binding(get: { slots[key] ?? "" }, set: { slots[key] = $0 }))
+                }
+                let ready = !filled.isEmpty
+                    && !filled.lowercased().contains("<lora:") && row.phraseChoices.contains(phrase)
+                if filled.isEmpty && placeholders.allSatisfy({ !(slots[$0] ?? "").isEmpty }) {
+                    Text("Check the fields. The phrase must fit in 4096 UTF-8 bytes.").foregroundStyle(.orange)
+                }
+                if duplicate { Text("Already present in this prompt").foregroundStyle(.orange) }
+                if ready && row.supports(checkpoint) {
+                    Text("Preview").bold()
+                    Text(verbatim: proposal.rendered(adapters)).textSelection(.enabled)
+                }
+                HStack {
+                    Button("Copy phrase") { copy(filled) }.disabled(!ready)
+                    Button(index == nil ? "Add with phrase" : "Apply phrase") { stage = proposal }
+                        .disabled(!ready || duplicate || !row.supports(checkpoint) ||
+                                  index.map { !stage.layers[$0].active } == true)
+                }
+            }
+            if let example = info?.example, !example.isEmpty {
+                Text("Example · untested").bold()
+                Text(verbatim: example).textSelection(.enabled)
+                let joined = stage.rendered(adapters)
+                let repeats = stage.prefix(adapters).contains { LoRAPrompt.contains(example, phrase: $0) }
+                if repeats { Text("Example repeats an active trigger").foregroundStyle(.orange) }
+                DisclosureGroup("Preview appended prompt") {
+                    Text(verbatim: joined + (stage.prompt.isEmpty ? "" : " ") + example).textSelection(.enabled)
+                }
+                HStack {
+                    Button("Copy example") { copy(example) }
+                    Button("Append example") {
+                        stage.prompt += (stage.prompt.isEmpty ? "" : " ") + example
+                    }.disabled(LoRAPrompt.contains(stage.prompt, phrase: example) || repeats)
+                }
+            }
+            if row.supports(checkpoint), let checkpoint, stage.layers.allSatisfy({ layer in
+                !layer.active || adapters.first(where: { $0.id == layer.id })?.supports(checkpoint) == true
+            }) {
+                let matches = stacks.filter { stack in
+                    stack.checkpoint == checkpoint.name && stack.layers.contains { $0.id == row.id }
+                }
+                ForEach(Array(matches.prefix(3).enumerated()), id: \.offset) { _, stack in
+                    Text("Tested locally · " + stack.checkpoint).bold()
+                    ForEach(Array(stack.layers.enumerated()), id: \.offset) { i, layer in
+                        let name = adapters.first { $0.id == layer.id }?.name ?? "Missing"
+                        Text("\(i + 1). \(name) × \(layer.strength.formatted())")
+                    }
+                }
+                if matches.isEmpty, let partner = adapters.first(where: {
+                    $0.id != row.id && $0.guidance?.family == row.family &&
+                    $0.supports(checkpoint) && $0.displayCategory != row.displayCategory &&
+                    ["Lighting", "Illustration & painting", "Pixel art"].contains($0.displayCategory.replacingOccurrences(of: " (suggested)", with: ""))
+                }), info?.family == row.family {
+                    Text("Experimental pairing · " + checkpoint.name).bold()
+                    Text("1. \(row.name) × \(row.strength.formatted())\n2. \(partner.name) × 0.2")
+                    Text("Compare with the first layer alone at the same seed.").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .font(.caption)
+        .buttonStyle(.borderless)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

@@ -121,6 +121,7 @@ class ChainTests(unittest.IsolatedAsyncioTestCase):
     async def test_adapter_catalog_and_reference_recipe(self):
         catalog = await self.client.loras()
         self.assertEqual(catalog["adapters"], [])
+        self.assertEqual(catalog["tested_stacks"], [])
         self.models.models["draw"] = RuntimeModel("draw", "stable-diffusion.cpp",
                                                  "klein-9b.gguf", 1, task="image-generation")
         steps = [
